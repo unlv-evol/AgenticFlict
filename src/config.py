@@ -23,6 +23,11 @@ Environment Variables:
     PIPELINE_VERSION: Provenance tag written to every output row (default: ``dev``).
     STORE_CONFLICT_TEXT: Set to ``1`` to store full conflict text in the regions table.
     CONFLICT_TEXT_PREVIEW_LINES: Lines to include in conflict text previews (default: ``5``).
+    INCLUDE_MERGED: Set to ``1`` to include merged PRs in extraction (default: ``0``).
+    RECOVER_BRANCH_UPDATES: Set to ``1`` to run M2 branch-update recovery for merged PRs (default: ``1``).
+    MERGE_ENGINE: Merge simulation engine (``worktree`` or ``merge_tree``; default: ``worktree``).
+    VALIDATE_DETERMINISM: Set to ``1`` to run deterministic repeat-merge validation (default: ``0``).
+    EXISTING_DATASET_PR_PATHS: Comma-separated CSV/Parquet paths with existing PR keys for dedup.
 """
 from __future__ import annotations
 
@@ -81,7 +86,12 @@ CONFLICT_TEXT_PREVIEW_LINES = int(os.environ.get("CONFLICT_TEXT_PREVIEW_LINES", 
 # --- Merged-PR extension flags ---
 INCLUDE_MERGED = os.environ.get("INCLUDE_MERGED", "0") == "1"
 RECOVER_BRANCH_UPDATES = os.environ.get("RECOVER_BRANCH_UPDATES", "1") == "1"
-MERGE_ENGINE = os.environ.get("MERGE_ENGINE", "worktree")  # worktree | merge_tree
+MERGE_ENGINE = os.environ.get("MERGE_ENGINE", "worktree").strip().lower()  # worktree | merge_tree
+if MERGE_ENGINE not in {"worktree", "merge_tree"}:
+    MERGE_ENGINE = "worktree"
+
+# --- Validation flags ---
+VALIDATE_DETERMINISM = os.environ.get("VALIDATE_DETERMINISM", "0") == "1"
 
 # Paths to released dataset(s) for deduplication (comma-separated)
 EXISTING_DATASET_PR_PATHS = [

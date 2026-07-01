@@ -25,6 +25,28 @@ from extractor import prepare_prs, extract_one
 from git_ops import ensure_repo
 
 
+def _is_parquet_path(path: str) -> bool:
+    ext = os.path.splitext(path)[1].lower()
+    return ext in {".parquet", ".pq"}
+
+
+def _read_table(path: str, usecols: list[str] | None = None) -> pd.DataFrame:
+    if _is_parquet_path(path):
+        if usecols:
+            return pd.read_parquet(path, columns=usecols)
+        return pd.read_parquet(path)
+    if usecols:
+        return pd.read_csv(path, usecols=usecols)
+    return pd.read_csv(path)
+
+
+def _write_table(df: pd.DataFrame, path: str) -> None:
+    if _is_parquet_path(path):
+        df.to_parquet(path, index=False)
+    else:
+        df.to_csv(path, index=False)
+
+
 def append_df(df: pd.DataFrame, path: str, dedupe_subset: list[str] | None = None) -> None:
     """Append a DataFrame to a CSV file with optional deduplication.
 
@@ -39,18 +61,16 @@ def append_df(df: pd.DataFrame, path: str, dedupe_subset: list[str] | None = Non
     if df is None or df.empty:
         return
 
-    if dedupe_subset is None:
-        write_header = not os.path.exists(path)
-        df.to_csv(path, mode="a", header=write_header, index=False)
-        return
-
     if os.path.exists(path):
-        old = pd.read_csv(path)
+        old = _read_table(path)
         merged = pd.concat([old, df], ignore_index=True)
-        merged = merged.drop_duplicates(subset=dedupe_subset, keep="last")
-        merged.to_csv(path, index=False)
     else:
-        df.drop_duplicates(subset=dedupe_subset, keep="last").to_csv(path, index=False)
+        merged = df.copy()
+
+    if dedupe_subset is not None:
+        merged = merged.drop_duplicates(subset=dedupe_subset, keep="last")
+
+    _write_table(merged, path)
 
 
 def load_done_pr_keys(pr_path: str, retry_failed: bool = False) -> set[str]:
@@ -70,7 +90,7 @@ def load_done_pr_keys(pr_path: str, retry_failed: bool = False) -> set[str]:
         return set()
 
     try:
-        df = pd.read_csv(pr_path, usecols=["pr_key", "status_code"])
+        df = _read_table(pr_path, usecols=["pr_key", "status_code"])
     except Exception:
         return set()
 
@@ -106,13 +126,8 @@ def load_existing_pr_keys(paths: list[str]) -> set[str]:
         if not path or not os.path.exists(path):
             continue
         try:
-            # Try parquet first
-            if path.endswith(".parquet") or path.endswith(".pq"):
-                df = pd.read_parquet(path, columns=["pr_key"])
-            else:
-                # Try CSV as fallback
-                df = pd.read_csv(path, usecols=["pr_key"])
-            
+            df = _read_table(path, usecols=["pr_key"])
+
             if "pr_key" in df.columns:
                 existing_keys.update(df["pr_key"].astype(str).dropna().tolist())
         except Exception:
@@ -137,6 +152,50 @@ def group_prs_by_repo(prs: pd.DataFrame) -> dict[str, list[dict]]:
     for r in prs.to_dict(orient="records"):
         grouped[r["repo_full_name"]].append(r)
     return grouped
+
+
+def print_validation_summary(pr_path: str, regions_path: str) -> None:
+    """Print phase-6 validation coverage summary from current outputs."""
+    if not os.path.exists(pr_path):
+        print("[VALIDATION] PR output missing; skipped summary.")
+        return
+
+    try:
+        pr_df = _read_table(pr_path)
+    except Exception as e:
+        print(f"[VALIDATION] Failed reading PR output: {e}")
+        return
+
+    if pr_df.empty:
+        print("[VALIDATION] PR output empty; skipped summary.")
+        return
+
+    if "status_code" in pr_df.columns:
+        print("[VALIDATION] PR status_code coverage:")
+        print(pr_df["status_code"].fillna("<null>").value_counts(dropna=False).to_string())
+
+    print("[VALIDATION] PR conflict_origin coverage:")
+    if "conflict_origin" in pr_df.columns:
+        print(pr_df["conflict_origin"].fillna("<null>").value_counts(dropna=False).to_string())
+    else:
+        print("  - conflict_origin column missing (likely fallback/error-only PR rows)")
+
+    print("[VALIDATION] PR is_occurred coverage:")
+    if "is_occurred" in pr_df.columns:
+        print(pr_df["is_occurred"].fillna("<null>").value_counts(dropna=False).to_string())
+    else:
+        print("  - is_occurred column missing (likely fallback/error-only PR rows)")
+
+    if os.path.exists(regions_path):
+        try:
+            reg_df = _read_table(regions_path, usecols=["region_id", "conflict_origin"])
+            if not reg_df.empty:
+                dupes = int(reg_df.duplicated(subset=["region_id"]).sum())
+                print(f"[VALIDATION] Duplicate region_id rows: {dupes}")
+                print("[VALIDATION] Region conflict_origin coverage:")
+                print(reg_df["conflict_origin"].fillna("<null>").value_counts(dropna=False).to_string())
+        except Exception as e:
+            print(f"[VALIDATION] Failed reading regions output: {e}")
 
 
 def main() -> int:
@@ -225,7 +284,7 @@ def main() -> int:
                     "error_message_trunc": str(e)[:300],
                 }])
 
-                append_df(fallback, OUT_PR)
+                append_df(fallback, OUT_PR, dedupe_subset=["pr_key"])
                 append_df(fallback_runlog, OUT_RUNLOG)
 
             continue
@@ -266,14 +325,22 @@ def main() -> int:
                     "error_message_trunc": str(e)[:300],
                 }])
 
-                append_df(fallback, OUT_PR)
+                append_df(fallback, OUT_PR, dedupe_subset=["pr_key"])
                 append_df(fallback_runlog, OUT_RUNLOG)
                 continue
 
-            append_df(pr_df, OUT_PR)
-            append_df(regions_df, OUT_REGIONS)
-            append_df(conflict_files_df, OUT_CONFLICT_FILES)
-            append_df(conflict_file_commits_df, OUT_CONFLICT_FILE_COMMITS)
+            append_df(pr_df, OUT_PR, dedupe_subset=["pr_key"])
+            append_df(regions_df, OUT_REGIONS, dedupe_subset=["region_id"])
+            append_df(
+                conflict_files_df,
+                OUT_CONFLICT_FILES,
+                dedupe_subset=["pr_key", "file_path", "conflict_origin", "resolving_oid"],
+            )
+            append_df(
+                conflict_file_commits_df,
+                OUT_CONFLICT_FILE_COMMITS,
+                dedupe_subset=["pr_key", "file_path", "conflict_origin", "resolving_oid"],
+            )
             append_df(repo_df, OUT_REPO, dedupe_subset=["repo_full_name"])
             append_df(runlog_df, OUT_RUNLOG)
 
@@ -284,6 +351,7 @@ def main() -> int:
     print(" -", OUT_CONFLICT_FILE_COMMITS)
     print(" -", OUT_REPO)
     print(" -", OUT_RUNLOG)
+    print_validation_summary(OUT_PR, OUT_REGIONS)
     return 0
 
 

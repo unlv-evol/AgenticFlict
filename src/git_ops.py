@@ -359,6 +359,7 @@ def merge_test(
     repo_path: str,
     base_oid: str,
     head_oid: str,
+    merge_engine: str = "worktree",
 ) -> Tuple[bool, Optional[ConflictMetrics], List[Dict[str, Any]], List[str], str]:
     """Perform a deterministic local merge simulation.
 
@@ -371,6 +372,12 @@ def merge_test(
         base_oid: Commit SHA to use as the merge base.
         head_oid: Commit SHA of the incoming branch.
 
+    Args:
+        merge_engine: Merge strategy. ``"worktree"`` uses a real
+            working-tree merge. ``"merge_tree"`` runs a lightweight
+            ``git merge-tree`` precheck and then falls back to
+            ``"worktree"`` to retain file/region extraction.
+
     Returns:
         A 5-tuple ``(clean, metrics, regions, conflict_files, detail)``
         where:
@@ -382,25 +389,32 @@ def merge_test(
         - ``conflict_files`` is a list of conflicting file paths.
         - ``detail`` is a short diagnostic string.
     """
+    detail_prefix = ""
+    if merge_engine == "merge_tree":
+        # Precheck only: we still run worktree merge so we can extract
+        # conflicting files and region-level details.
+        rc_mt, _, err_mt = run(["git", "merge-tree", "--write-tree", base_oid, head_oid], cwd=repo_path)
+        detail_prefix = "merge_tree_precheck=ok; " if rc_mt == 0 else f"merge_tree_precheck=fail:{err_mt.strip()[:120]}; "
+
     run(["git", "reset", "--hard"], cwd=repo_path)
     run(["git", "clean", "-fd"], cwd=repo_path)
 
     rc, _, err = run(["git", "checkout", "-f", base_oid], cwd=repo_path)
     if rc != 0:
-        return False, None, [], [], f"base_checkout_failed: {err.strip()[:200]}"
+        return False, None, [], [], f"{detail_prefix}base_checkout_failed: {err.strip()[:200]}"
 
     run(["git", "checkout", "-B", "__agentconflict_tmp__"], cwd=repo_path)
 
     rc, _, err = run(["git", "merge", "--no-commit", "--no-ff", head_oid], cwd=repo_path)
     if rc == 0:
         run(["git", "merge", "--abort"], cwd=repo_path)
-        return True, ConflictMetrics(has_text_conflict=False), [], [], "merge_clean"
+        return True, ConflictMetrics(has_text_conflict=False), [], [], f"{detail_prefix}merge_clean"
 
     conflict_files = list_conflicting_files(repo_path)
     regions, metrics = compute_conflict_details(repo_path, conflict_files)
 
     run(["git", "merge", "--abort"], cwd=repo_path)
-    return False, metrics, regions, conflict_files, f"merge_failed: {err.strip()[:200]}"
+    return False, metrics, regions, conflict_files, f"{detail_prefix}merge_failed: {err.strip()[:200]}"
 
 
 def list_pr_merge_commits(repo_path: str, base_oid: str, head_oid: str) -> List[Dict[str, Any]]:

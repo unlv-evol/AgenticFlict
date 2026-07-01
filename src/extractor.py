@@ -6,7 +6,15 @@ from uuid import uuid4
 import pandas as pd
 from tqdm import tqdm
 
-from config import MAX_PRS, EXTRACTED_AT, PIPELINE_VERSION, INCLUDE_MERGED, RECOVER_BRANCH_UPDATES
+from config import (
+    MAX_PRS,
+    EXTRACTED_AT,
+    PIPELINE_VERSION,
+    INCLUDE_MERGED,
+    RECOVER_BRANCH_UPDATES,
+    MERGE_ENGINE,
+    VALIDATE_DETERMINISM,
+)
 from github_client import GitHubTokenPool
 from git_ops import (
     ensure_repo,
@@ -42,6 +50,25 @@ def _err_class(status_code: str) -> str:
     if status_code.startswith("SKIP_"):
         return "filtered"
     return "unknown"
+
+
+def _validate_pr_provenance(pr_row: PRRow) -> list[str]:
+    """Validate provenance invariants for a PR row and return issues."""
+    issues: list[str] = []
+
+    if pr_row.conflict_origin == "merge_commit" and not pr_row.resolving_oid:
+        issues.append("merge_commit_missing_resolving_oid")
+
+    if pr_row.conflict_origin == "counterfactual":
+        if pr_row.is_occurred is not False:
+            issues.append("counterfactual_is_occurred_must_be_false")
+        if not pr_row.base_cf_oid:
+            issues.append("counterfactual_missing_base_cf_oid")
+
+    if pr_row.is_occurred is True and pr_row.conflict_origin not in {"merge_commit"}:
+        issues.append("is_occurred_true_requires_merge_commit_origin")
+
+    return issues
 
 
 def prepare_prs(raw_df: pd.DataFrame) -> pd.DataFrame:
@@ -457,7 +484,42 @@ def extract_one(
         repo_path,
         pr_row.base_sim_oid,
         pr_row.head_sim_oid,
+        merge_engine=MERGE_ENGINE,
     )
+
+    if VALIDATE_DETERMINISM:
+        ok2, metrics2, _, _, _ = merge_test(
+            repo_path,
+            pr_row.base_sim_oid,
+            pr_row.head_sim_oid,
+            merge_engine=MERGE_ENGINE,
+        )
+        det_a = bool((not ok) and metrics and metrics.has_text_conflict)
+        det_b = bool((not ok2) and metrics2 and metrics2.has_text_conflict)
+        if det_a != det_b:
+            pr_row.status_code = "ERR_NONDETERMINISTIC"
+            pr_row.error_class = "merge"
+            pr_row.error_message_trunc = "determinism gate failed: repeated merge outcome mismatch"
+            pr_rows.append(to_dict(pr_row))
+            runlog_rows.append({
+                "run_id": run_id,
+                "extracted_at": EXTRACTED_AT,
+                "pipeline_version": PIPELINE_VERSION,
+                "pr_key": pr_key,
+                "repo_full_name": repo_full_name,
+                "pr_number": pr_number,
+                "status_code": pr_row.status_code,
+                "error_class": pr_row.error_class,
+                "error_message_trunc": pr_row.error_message_trunc,
+            })
+            return (
+                pd.DataFrame(pr_rows),
+                pd.DataFrame(region_rows),
+                pd.DataFrame(conflict_file_rows),
+                pd.DataFrame(list(repo_rows_by_repo.values())),
+                pd.DataFrame(runlog_rows),
+                pd.DataFrame(conflict_file_commit_rows),
+            )
 
     if ok:
         pr_row.status_code = "OK_MERGE_CLEAN"
@@ -535,8 +597,10 @@ def extract_one(
                 "num_regions_in_file": counts.get(fp, {}).get("num_regions_in_file", 0),
                 "conflict_lines_in_file": counts.get(fp, {}).get("conflict_lines_in_file", 0),
                 "conflict_type": ctype,
-                "conflict_stage_mask": stage_mask,                "conflict_origin": pr_row.conflict_origin,
-                "resolving_oid": pr_row.resolving_oid,            })
+                "conflict_stage_mask": stage_mask,
+                "conflict_origin": pr_row.conflict_origin,
+                "resolving_oid": pr_row.resolving_oid,
+            })
 
             # Attribution uses the original available base/head OIDs for "last touch"
             head_touch = last_touch_commit(repo_path, pr_row.head_oid, fp)
@@ -556,6 +620,8 @@ def extract_one(
                 "head_last_touch_oid": head_touch,
                 "base_last_touch_oid": base_touch,
                 "attribution_method": "git_log_last_touch",
+                "conflict_origin": pr_row.conflict_origin,
+                "resolving_oid": pr_row.resolving_oid,
             })
 
     # ------------------------------------------------------------------
@@ -615,6 +681,59 @@ def extract_one(
             ok2, m2, regs2, cfiles2, _ = merge_test(repo_path, parents[0], parents[1])
             if (not ok2) and m2 and m2.has_text_conflict:
                 n_bu += 1
+                counts2: Dict[str, Dict[str, int]] = {}
+                for reg in regs2:
+                    fp = reg.get("file_path")
+                    if not fp:
+                        continue
+                    counts2.setdefault(fp, {"num_regions_in_file": 0, "conflict_lines_in_file": 0})
+                    counts2[fp]["num_regions_in_file"] += 1
+                    counts2[fp]["conflict_lines_in_file"] += int(reg.get("total_region_lines") or 0)
+
+                for fp in cfiles2:
+                    file_ext = ("." + fp.split(".")[-1].lower()) if "." in fp else ""
+                    ctype, stage_mask = conflict_type_for_path(repo_path, fp)
+                    conflict_file_rows.append({
+                        "run_id": run_id,
+                        "extracted_at": EXTRACTED_AT,
+                        "pipeline_version": PIPELINE_VERSION,
+                        "pr_key": pr_key,
+                        "repo_full_name": repo_full_name,
+                        "pr_number": pr_number,
+                        "agent": agent,
+                        "base_oid": parents[0],
+                        "head_oid": parents[1],
+                        "file_path": fp,
+                        "file_ext": file_ext,
+                        "num_regions_in_file": counts2.get(fp, {}).get("num_regions_in_file", 0),
+                        "conflict_lines_in_file": counts2.get(fp, {}).get("conflict_lines_in_file", 0),
+                        "conflict_type": ctype,
+                        "conflict_stage_mask": stage_mask,
+                        "conflict_origin": "branch_update",
+                        "resolving_oid": upd["commit"],
+                    })
+
+                    head_touch2 = last_touch_commit(repo_path, parents[1], fp)
+                    base_touch2 = last_touch_commit(repo_path, parents[0], fp)
+                    conflict_file_commit_rows.append({
+                        "run_id": run_id,
+                        "extracted_at": EXTRACTED_AT,
+                        "pipeline_version": PIPELINE_VERSION,
+                        "pr_key": pr_key,
+                        "repo_full_name": repo_full_name,
+                        "pr_number": pr_number,
+                        "agent": agent,
+                        "base_oid": parents[0],
+                        "head_oid": parents[1],
+                        "file_path": fp,
+                        "file_ext": file_ext,
+                        "head_last_touch_oid": head_touch2,
+                        "base_last_touch_oid": base_touch2,
+                        "attribution_method": "git_log_last_touch",
+                        "conflict_origin": "branch_update",
+                        "resolving_oid": upd["commit"],
+                    })
+
                 for reg in regs2:
                     fp = reg.get("file_path")
                     if not fp:
@@ -651,8 +770,32 @@ def extract_one(
                         "conflict_origin": "branch_update",
                         "resolving_oid": upd["commit"],
                     })
-                # Optionally also populate conflict_file_rows for cfiles2
         pr_row.num_branch_update_conflicts = n_bu
+
+    # Validation gates: provenance invariants + region_id uniqueness
+    issues = _validate_pr_provenance(pr_row)
+    if region_rows:
+        region_ids = [x.get("region_id") for x in region_rows if x.get("region_id")]
+        if len(region_ids) != len(set(region_ids)):
+            issues.append("duplicate_region_id")
+
+    if issues:
+        pr_row.status_code = "ERR_VALIDATION"
+        pr_row.error_class = "unknown"
+        pr_row.error_message_trunc = ";".join(issues)[:300]
+        if pr_rows:
+            pr_rows[-1] = to_dict(pr_row)
+        else:
+            pr_rows.append(to_dict(pr_row))
+        if runlog_rows:
+            runlog_rows[-1]["status_code"] = pr_row.status_code
+            runlog_rows[-1]["error_class"] = pr_row.error_class
+            runlog_rows[-1]["error_message_trunc"] = pr_row.error_message_trunc
+            runlog_rows[-1]["validation_issues"] = ";".join(issues)
+
+    # Persist M2 count on already-materialized PR row dict.
+    if pr_rows:
+        pr_rows[-1]["num_branch_update_conflicts"] = pr_row.num_branch_update_conflicts
 
     return (
         pd.DataFrame(pr_rows),

@@ -48,3 +48,12 @@ RETRY_SLEEP_SECS=5
 STORE_CONFLICT_TEXT=0
 CONFLICT_TEXT_PREVIEW_LINES=5
 
+# ================================
+# Merged-PR Extension / Validation
+# ================================
+INCLUDE_MERGED=0
+RECOVER_BRANCH_UPDATES=1
+MERGE_ENGINE=worktree
+VALIDATE_DETERMINISM=0
+EXISTING_DATASET_PR_PATHS=
+

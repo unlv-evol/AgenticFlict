@@ -120,6 +120,8 @@ To enable the extension, set `INCLUDE_MERGED=1` in your `.env` file:
 ```bash
 INCLUDE_MERGED=1                          # Include merged PRs (default: 0)
 RECOVER_BRANCH_UPDATES=1                  # Recover M2 branch-update conflicts (default: 1)
+MERGE_ENGINE=worktree                     # worktree | merge_tree (default: worktree)
+VALIDATE_DETERMINISM=0                    # Re-run merge simulation and compare outcomes (default: 0)
 EXISTING_DATASET_PR_PATHS=path/to/v1.csv  # Dedup against released v1 dataset
 ```
 

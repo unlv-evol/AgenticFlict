@@ -101,6 +101,12 @@ Enable the extension during extraction:
 
    INCLUDE_MERGED=1 python main.py
 
+Optional phase-4/phase-6 controls:
+
+.. code-block:: bash
+
+   MERGE_ENGINE=merge_tree VALIDATE_DETERMINISM=1 INCLUDE_MERGED=1 python main.py
+
 or filter the loaded dataset:
 
 .. code-block:: python
