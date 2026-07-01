@@ -155,7 +155,7 @@ def group_prs_by_repo(prs: pd.DataFrame) -> dict[str, list[dict]]:
 
 
 def print_validation_summary(pr_path: str, regions_path: str) -> None:
-    """Print phase-6 validation coverage summary from current outputs."""
+    """Print validation coverage summary from current outputs."""
     if not os.path.exists(pr_path):
         print("[VALIDATION] PR output missing; skipped summary.")
         return

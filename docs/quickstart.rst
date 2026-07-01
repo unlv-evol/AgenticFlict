@@ -101,7 +101,7 @@ Enable the extension during extraction:
 
    INCLUDE_MERGED=1 python main.py
 
-Optional phase-4/phase-6 controls:
+Optional controls:
 
 .. code-block:: bash
 

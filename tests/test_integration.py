@@ -24,7 +24,7 @@ class _FakeGitHubTokenPool:
         return self.payload
 
 
-class Phase7IntegrationTests(unittest.TestCase):
+class IntegrationTests(unittest.TestCase):
     def _git(self, repo: Path, *args: str) -> str:
         cp = subprocess.run(
             ["git", *args],
