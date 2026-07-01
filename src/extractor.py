@@ -6,7 +6,7 @@ from uuid import uuid4
 import pandas as pd
 from tqdm import tqdm
 
-from config import MAX_PRS, EXTRACTED_AT, PIPELINE_VERSION
+from config import MAX_PRS, EXTRACTED_AT, PIPELINE_VERSION, INCLUDE_MERGED, RECOVER_BRANCH_UPDATES
 from github_client import GitHubTokenPool
 from git_ops import (
     ensure_repo,
@@ -14,6 +14,7 @@ from git_ops import (
     last_touch_commit,
     conflict_type_for_path,
     resolve_base_oid_before,
+    list_pr_merge_commits,
 )
 from normalize import normalize_prs
 from schema import PRRow, to_dict
@@ -215,10 +216,12 @@ def extract_one(
         )
 
     # ------------------------------------------------------------------
-    # Step 2: Store only OPEN and CLOSED-unmerged PRs
-    # Merged PRs are excluded from dataset tables, but logged in runlog.
+    # Step 2: Handle merged vs unmerged PRs (gate on INCLUDE_MERGED flag)
     # ------------------------------------------------------------------
-    if pr_row.gh_state == "CLOSED" and pr_row.merged_at:
+    is_merged = (pr_row.gh_state == "MERGED") or (pr_row.gh_state == "CLOSED" and pr_row.merged_at)
+    
+    if is_merged and not INCLUDE_MERGED:
+        # Legacy behavior: skip merged PRs
         runlog_rows.append({
             "run_id": run_id,
             "extracted_at": EXTRACTED_AT,
@@ -237,6 +240,25 @@ def extract_one(
             pd.DataFrame(runlog_rows),
             pd.DataFrame(),
         )
+
+    # Set provenance for unmerged paths (will be updated for merged).
+    if pr_row.gh_state == "OPEN":
+        pr_row.conflict_origin = "unmerged_open"
+        pr_row.is_occurred = False
+    elif pr_row.gh_state == "CLOSED" and not is_merged:
+        pr_row.conflict_origin = "unmerged_closed"
+        pr_row.is_occurred = False
+    elif is_merged:
+        # Provenance will be set in Step 4 based on M1/M3 class.
+        pass
+
+    # Extract merge commit metadata for classification (if merged)
+    pr_row.merge_commit_parents = None
+    if is_merged:
+        mc = (pr.get("mergeCommit") or {})
+        pr_row.merge_commit_oid = mc.get("oid")
+        parent_info = (mc.get("parents") or {})
+        pr_row.merge_commit_parents = parent_info.get("totalCount")
 
     # Since this PR will be retained, keep the repo row too.
     repo_rows_by_repo[repo_full_name] = repo_row
@@ -277,7 +299,8 @@ def extract_one(
     # ------------------------------------------------------------------
     # Step 4: Determine simulation anchors
     # OPEN PRs  -> current base_oid/current head_oid
-    # CLOSED PRs -> base branch state at closedAt + available current head_oid
+    # CLOSED-unmerged PRs -> base branch state at closedAt + available current head_oid
+    # MERGED PRs (M1/M3) -> depends on merge commit structure
     # ------------------------------------------------------------------
     if not pr_row.head_oid:
         pr_row.status_code = "ERR_MISSING_OID"
@@ -336,6 +359,57 @@ def extract_one(
         pr_row.simulation_anchor_time = EXTRACTED_AT
         pr_row.base_sim_oid = pr_row.base_oid
         pr_row.head_sim_oid = pr_row.head_oid
+
+    elif is_merged:
+        # Merged PR: classify as M1 or M3
+        nparents = pr_row.merge_commit_parents or 0
+        mc = pr.get("mergeCommit") or {}
+        nodes = [n["oid"] for n in (mc.get("parents") or {}).get("nodes", [])]
+
+        if nparents >= 2 and len(nodes) >= 2:
+            # M1: replay merge commit parents
+            pr_row.conflict_origin = "merge_commit"
+            pr_row.is_occurred = True
+            pr_row.resolving_oid = pr_row.merge_commit_oid
+            pr_row.simulation_mode = "merged_replay_parents"
+            pr_row.simulation_anchor_time = pr_row.merged_at
+            pr_row.base_sim_oid = nodes[0]  # base side (M^1)
+            pr_row.head_sim_oid = nodes[1]  # head side (M^2)
+        else:
+            # M3: counterfactual squash/rebase
+            pr_row.conflict_origin = "counterfactual"
+            pr_row.is_occurred = False
+            pr_row.simulation_mode = "merged_counterfactual"
+            pr_row.simulation_anchor_time = pr_row.merged_at
+            pr_row.head_sim_oid = pr_row.head_oid
+            pr_row.base_sim_oid = resolve_base_oid_before(
+                repo_path, pr_row.base_ref_name, pr_row.merged_at
+            )
+            pr_row.base_cf_oid = pr_row.base_sim_oid
+            if not pr_row.base_sim_oid:
+                pr_row.status_code = "ERR_BASE_SIM_OID"
+                pr_row.error_class = "missing_ref"
+                pr_row.error_message_trunc = "failed to resolve base commit before mergedAt"
+                pr_rows.append(to_dict(pr_row))
+                runlog_rows.append({
+                    "run_id": run_id,
+                    "extracted_at": EXTRACTED_AT,
+                    "pipeline_version": PIPELINE_VERSION,
+                    "pr_key": pr_key,
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "status_code": pr_row.status_code,
+                    "error_class": pr_row.error_class,
+                    "error_message_trunc": pr_row.error_message_trunc,
+                })
+                return (
+                    pd.DataFrame(pr_rows),
+                    pd.DataFrame(region_rows),
+                    pd.DataFrame(conflict_file_rows),
+                    pd.DataFrame(list(repo_rows_by_repo.values())),
+                    pd.DataFrame(runlog_rows),
+                    pd.DataFrame(conflict_file_commit_rows),
+                )
 
     else:
         # closed-unmerged PR
@@ -461,8 +535,8 @@ def extract_one(
                 "num_regions_in_file": counts.get(fp, {}).get("num_regions_in_file", 0),
                 "conflict_lines_in_file": counts.get(fp, {}).get("conflict_lines_in_file", 0),
                 "conflict_type": ctype,
-                "conflict_stage_mask": stage_mask,
-            })
+                "conflict_stage_mask": stage_mask,                "conflict_origin": pr_row.conflict_origin,
+                "resolving_oid": pr_row.resolving_oid,            })
 
             # Attribution uses the original available base/head OIDs for "last touch"
             head_touch = last_touch_commit(repo_path, pr_row.head_oid, fp)
@@ -494,7 +568,10 @@ def extract_one(
                 continue
 
             file_ext = ("." + fp.split(".")[-1].lower()) if "." in fp else ""
-            region_id = f"{pr_key}:{fp}:{reg.get('conflict_index')}"
+            # Collision-safe region ID: include origin and partial resolving_oid
+            origin = pr_row.conflict_origin or "na"
+            rtag = (pr_row.resolving_oid or "na")[:7] if pr_row.resolving_oid else "na"
+            region_id = f"{pr_key}:{origin}:{rtag}:{fp}:{reg.get('conflict_index')}"
 
             region_rows.append({
                 "run_id": run_id,
@@ -522,7 +599,60 @@ def extract_one(
                 "theirs_preview": reg.get("theirs_preview"),
                 "ours_text": reg.get("ours_text"),
                 "theirs_text": reg.get("theirs_text"),
+                "conflict_origin": pr_row.conflict_origin,
+                "resolving_oid": pr_row.resolving_oid,
             })
+
+    # ------------------------------------------------------------------
+    # Additive M2 pass: replay branch-update merges if enabled (for merged PRs)
+    # ------------------------------------------------------------------
+    if is_merged and RECOVER_BRANCH_UPDATES and pr_row.base_oid and pr_row.head_oid:
+        n_bu = 0
+        for upd in list_pr_merge_commits(repo_path, pr_row.base_oid, pr_row.head_oid):
+            parents = upd.get("parents", [])
+            if len(parents) < 2:
+                continue
+            ok2, m2, regs2, cfiles2, _ = merge_test(repo_path, parents[0], parents[1])
+            if (not ok2) and m2 and m2.has_text_conflict:
+                n_bu += 1
+                for reg in regs2:
+                    fp = reg.get("file_path")
+                    if not fp:
+                        continue
+                    file_ext = ("." + fp.split(".")[-1].lower()) if "." in fp else ""
+                    rtag = upd["commit"][:7]
+                    region_id_m2 = f"{pr_key}:branch_update:{rtag}:{fp}:{reg['conflict_index']}"
+                    region_rows.append({
+                        "run_id": run_id,
+                        "extracted_at": EXTRACTED_AT,
+                        "pipeline_version": PIPELINE_VERSION,
+                        "region_id": region_id_m2,
+                        "pr_key": pr_key,
+                        "repo_full_name": repo_full_name,
+                        "pr_number": pr_number,
+                        "agent": agent,
+                        "base_oid": parents[0],
+                        "head_oid": parents[1],
+                        "file_path": fp,
+                        "file_ext": file_ext,
+                        "conflict_index": reg.get("conflict_index"),
+                        "start_line": reg.get("start_line"),
+                        "mid_line": reg.get("mid_line"),
+                        "end_line": reg.get("end_line"),
+                        "ours_lines": reg.get("ours_lines"),
+                        "theirs_lines": reg.get("theirs_lines"),
+                        "total_region_lines": reg.get("total_region_lines"),
+                        "ours_sha256": reg.get("ours_sha256"),
+                        "theirs_sha256": reg.get("theirs_sha256"),
+                        "ours_preview": reg.get("ours_preview"),
+                        "theirs_preview": reg.get("theirs_preview"),
+                        "ours_text": reg.get("ours_text"),
+                        "theirs_text": reg.get("theirs_text"),
+                        "conflict_origin": "branch_update",
+                        "resolving_oid": upd["commit"],
+                    })
+                # Optionally also populate conflict_file_rows for cfiles2
+        pr_row.num_branch_update_conflicts = n_bu
 
     return (
         pd.DataFrame(pr_rows),

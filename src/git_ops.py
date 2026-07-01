@@ -401,3 +401,32 @@ def merge_test(
 
     run(["git", "merge", "--abort"], cwd=repo_path)
     return False, metrics, regions, conflict_files, f"merge_failed: {err.strip()[:200]}"
+
+
+def list_pr_merge_commits(repo_path: str, base_oid: str, head_oid: str) -> List[Dict[str, Any]]:
+    """List merge commits on the PR head that the PR introduced (candidate branch updates).
+
+    Returns list of {"commit": sha, "parents": [p1, p2, ...]} for each merge commit
+    in base_oid..head_oid.
+
+    Args:
+        repo_path: Path to the local Git repository.
+        base_oid: Base commit OID (anchor point).
+        head_oid: Head commit OID (PR head).
+
+    Returns:
+        List of dicts with "commit" and "parents" keys.
+    """
+    rc, out, _ = run(
+        ["git", "rev-list", "--merges", "--parents", f"{base_oid}..{head_oid}"],
+        cwd=repo_path,
+    )
+    if rc != 0:
+        return []
+
+    res = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:  # commit + >=2 parents
+            res.append({"commit": parts[0], "parents": parts[1:]})
+    return res

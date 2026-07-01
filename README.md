@@ -109,6 +109,45 @@ A complete field-level mapping between versions is provided in `raw_to_clean_man
 
 ---
 
+## Merged PR Extension
+
+Starting from the v2 extension, AgenticFlict optionally includes **merged PRs** in addition to open and closed-unmerged PRs. This extension recovers merge conflicts that occurred during real PR merges (M1) and counterfactual conflicts that would have occurred under squash/rebase scenarios (M3), as well as branch-update conflicts discovered along the merge history (M2).
+
+### Extension Workflow
+
+To enable the extension, set `INCLUDE_MERGED=1` in your `.env` file:
+
+```bash
+INCLUDE_MERGED=1                          # Include merged PRs (default: 0)
+RECOVER_BRANCH_UPDATES=1                  # Recover M2 branch-update conflicts (default: 1)
+EXISTING_DATASET_PR_PATHS=path/to/v1.csv  # Dedup against released v1 dataset
+```
+
+### Provenance Fields
+
+All conflict records now include explicit provenance to distinguish **occurred** conflicts from **counterfactual** predictions:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `conflict_origin` | `unmerged_open` | Conflict in open PR (current state) |
+| `conflict_origin` | `unmerged_closed` | Conflict in closed-unmerged PR (at closure) |
+| `conflict_origin` | `merge_commit` | Conflict occurred during actual merge (M1) |
+| `conflict_origin` | `branch_update` | Conflict discovered on branch-update commit (M2) |
+| `conflict_origin` | `counterfactual` | Conflict would occur under squash/rebase (M3) |
+| `is_occurred` | `True` | Conflict actually occurred in history (M1, M2 resolved) |
+| `is_occurred` | `False` | Counterfactual prediction or unmerged PR (M3, M1/M2 unresolved) |
+| `resolving_oid` | commit SHA | The commit that resolved the conflict (M1/M2 only) |
+
+### Backward Compatibility
+
+- **Default behavior** (INCLUDE_MERGED=0): Only OPEN and CLOSED-unmerged PRs are extracted, matching v1 dataset
+- **Extended behavior** (INCLUDE_MERGED=1): All PR states included; provenance fields distinguish conflict types
+- **Deduplication**: Use `EXISTING_DATASET_PR_PATHS` to skip already-released v1 PRs and prevent re-emission
+
+> **Important for analysis**: Never pool `is_occurred=True` and `is_occurred=False` records in the same aggregate metric. Always split by provenance origin.
+
+---
+
 ## Schema and File Descriptions
 
 All tables are linked through a single canonical identifier:
@@ -135,15 +174,20 @@ The primary table. One row per simulated PR.
 | `total_conflict_lines` | int | Sum of conflict-marker-bounded lines |
 | `max_region_lines` | int | Lines in the largest single conflict region |
 | `mean_region_lines` | float | Mean lines per conflict region |
-| `simulation_mode` | string | `open` or `closed_unmerged` |
+| `simulation_mode` | string | `open_current`, `closed_base_at_close`, `merged_replay_parents`, `merged_counterfactual` |
 | `base_oid` | string | Base commit SHA used for simulation |
 | `head_oid` | string | Head commit SHA used for simulation |
-| `pr_state` | string | GitHub PR state (`OPEN` / `CLOSED`) |
+| `pr_state` | string | GitHub PR state (`OPEN` / `CLOSED` / `MERGED`) |
+| `conflict_origin` | string | Provenance: `unmerged_open`, `unmerged_closed`, `merge_commit`, `branch_update`, `counterfactual` |
+| `is_occurred` | bool | `True` if conflict actually occurred; `False` if counterfactual/unmerged |
+| `resolving_oid` | string | Commit SHA that resolved the conflict (M1/M2 only) |
+| `num_branch_update_conflicts` | int | Number of M2 branch-update conflicts (merged PRs only) |
 | `additions` | int | Lines added in the PR |
 | `deletions` | int | Lines deleted in the PR |
 | `changed_files` | int | Files changed in the PR |
 | `created_at` | datetime | PR creation timestamp |
 | `closed_at` | datetime | PR closure timestamp (if closed) |
+| `merged_at` | datetime | PR merge timestamp (if merged) |
 
 ### `agenticflict_conflict_files_{version}.csv`: File Level
 
@@ -156,6 +200,8 @@ One row per file involved in a conflict within a conflicting PR.
 | `conflict_type` | string | Git 3-way merge classification (e.g., `both_modified`, `both_added`) |
 | `num_regions` | int | Number of conflict regions in this file |
 | `total_lines` | int | Total conflict-bounded lines in this file |
+| `conflict_origin` | string | Provenance: inherited from parent PR |
+| `resolving_oid` | string | Commit SHA that resolved conflicts in this file |
 | `last_touch_commit` | string | SHA of last commit to touch this file on the base branch |
 
 ### `agenticflict_regions_{version}.csv`: Conflict Region Level
@@ -175,6 +221,8 @@ One row per conflict region (delimited by `<<<<<<<` / `=======` / `>>>>>>>` mark
 | `total_lines` | int | `ours_lines + theirs_lines` |
 | `ours_hash` | string | SHA-256 of the `ours` conflict block |
 | `theirs_hash` | string | SHA-256 of the `theirs` conflict block |
+| `conflict_origin` | string | Provenance: inherited from parent PR |
+| `resolving_oid` | string | Commit SHA that resolved this region |
 
 ### `agenticflict_conflict_file_commits_{version}.csv`: Commit Attribution
 

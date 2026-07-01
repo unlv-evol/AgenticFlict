@@ -37,7 +37,14 @@ query($owner:String!, $name:String!, $number:Int!) {
       headRefName
       baseRefOid
       headRefOid
-      mergeCommit { oid }
+      mergeCommit {
+        oid
+        committedDate
+        parents(first:5) {
+          totalCount
+          nodes { oid }
+        }
+      }
     }
   }
 }

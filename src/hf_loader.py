@@ -83,6 +83,7 @@ from config import (
     HF_LIMIT,
     HF_PARQUET_PATH,
     HF_PARQUET_ENGINE,
+    INCLUDE_MERGED,
 )
 
 
@@ -155,12 +156,19 @@ def _filter_open_closed(df: pd.DataFrame) -> pd.DataFrame:
         # If merged info missing, keep CLOSED and let GraphQL decide later
         closed_unmerged_mask = s == "CLOSED"
 
-    out = df[open_mask | closed_unmerged_mask].copy()
-
-    print(
-        f"[HF] Early state filter on '{state_col}' "
-        f"(merged column: {merged_col}): kept {len(out)}/{len(df)} rows"
-    )
+    if INCLUDE_MERGED:
+        merged_mask = (s == "MERGED") | ((s == "CLOSED") & (df[merged_col].notna()))
+        out = df[open_mask | closed_unmerged_mask | merged_mask].copy()
+        print(
+            f"[HF] Early state filter on '{state_col}' with INCLUDE_MERGED: "
+            f"kept {len(out)}/{len(df)} rows (OPEN + CLOSED-unmerged + MERGED)"
+        )
+    else:
+        out = df[open_mask | closed_unmerged_mask].copy()
+        print(
+            f"[HF] Early state filter on '{state_col}' "
+            f"(merged column: {merged_col}): kept {len(out)}/{len(df)} rows"
+        )
 
     return out
 

@@ -100,6 +100,16 @@ class PRRow:
     error_class: str = ""
     error_message_trunc: str = ""
 
+    # --- merged-PR extension: conflict provenance ---
+    conflict_origin: Optional[str] = None  # merge_commit | branch_update |
+                                            # counterfactual | unmerged_open |
+                                            # unmerged_closed
+    is_occurred: Optional[bool] = None      # True only for M1/M2
+    resolving_oid: Optional[str] = None     # commit that resolved it (M1/M2)
+    merge_commit_parents: Optional[int] = None  # parent count of merge commit
+    base_cf_oid: Optional[str] = None       # counterfactual base tip (M3)
+    num_branch_update_conflicts: Optional[int] = None  # M2 count
+
 def to_dict(x) -> Dict[str, Any]:
     """Convert a dataclass instance to a plain dictionary.
 

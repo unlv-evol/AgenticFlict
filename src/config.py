@@ -77,3 +77,14 @@ EXTRACTED_AT = datetime.now(timezone.utc).isoformat()
 # Store conflict text
 STORE_CONFLICT_TEXT = os.environ.get("STORE_CONFLICT_TEXT", "0") == "1"
 CONFLICT_TEXT_PREVIEW_LINES = int(os.environ.get("CONFLICT_TEXT_PREVIEW_LINES", "5"))
+
+# --- Merged-PR extension flags ---
+INCLUDE_MERGED = os.environ.get("INCLUDE_MERGED", "0") == "1"
+RECOVER_BRANCH_UPDATES = os.environ.get("RECOVER_BRANCH_UPDATES", "1") == "1"
+MERGE_ENGINE = os.environ.get("MERGE_ENGINE", "worktree")  # worktree | merge_tree
+
+# Paths to released dataset(s) for deduplication (comma-separated)
+EXISTING_DATASET_PR_PATHS = [
+    p.strip() for p in os.environ.get("EXISTING_DATASET_PR_PATHS", "").split(",")
+    if p.strip()
+]

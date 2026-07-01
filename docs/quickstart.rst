@@ -90,3 +90,42 @@ verify any conflict label with plain Git:
    git checkout {base_oid}
    git merge --no-commit --no-ff {head_oid}
    # Non-zero exit + conflict markers confirm a conflicting PR
+
+Analyzing merged PRs (v2+ extension)
+------------------------------------
+
+The v2+ extension includes merged PRs with explicit provenance tracking.
+Enable the extension during extraction:
+
+.. code-block:: bash
+
+   INCLUDE_MERGED=1 python main.py
+
+or filter the loaded dataset:
+
+.. code-block:: python
+
+   # Split by provenance
+   occurred = pr[pr['is_occurred'] == True]        # Real conflicts
+   counterfactual = pr[pr['is_occurred'] == False] # Hypothetical
+   
+   # Occurred conflicts by merge type
+   merge_commits = occurred[occurred['conflict_origin'] == 'merge_commit']
+   branch_updates = occurred[occurred['conflict_origin'] == 'branch_update']
+   
+   # Counterfactual squash/rebase conflicts
+   counterfactual_squash = pr[pr['conflict_origin'] == 'counterfactual']
+   
+   # Never mix occurred and counterfactual in the same metric
+   # Filter first, then aggregate separately
+
+Deduplicating against existing dataset
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If running against a previously released dataset, prevent re-emission:
+
+.. code-block:: bash
+
+   EXISTING_DATASET_PR_PATHS=/path/to/v1_pr.csv python main.py
+
+Multiple paths are comma-separated. CSV and Parquet formats are both supported.

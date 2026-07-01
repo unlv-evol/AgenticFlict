@@ -17,6 +17,7 @@ from config import (
     OUT_REPO,
     OUT_RUNLOG,
     MAX_PRS,
+    EXISTING_DATASET_PR_PATHS,
 )
 from github_client import GitHubTokenPool
 from hf_loader import load_hf_split
@@ -88,6 +89,39 @@ def load_done_pr_keys(pr_path: str, retry_failed: bool = False) -> set[str]:
     return set(df["pr_key"].dropna().tolist())
 
 
+def load_existing_pr_keys(paths: list[str]) -> set[str]:
+    """Load PR keys from existing released dataset files to prevent re-emission.
+
+    Attempts to read each path as Parquet first, then falls back to CSV.
+    Tolerates missing files and read errors; simply skips them.
+
+    Args:
+        paths: List of file paths (CSV or Parquet) containing released dataset PR records.
+
+    Returns:
+        Set of PR keys found in any of the files.
+    """
+    existing_keys = set()
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            # Try parquet first
+            if path.endswith(".parquet") or path.endswith(".pq"):
+                df = pd.read_parquet(path, columns=["pr_key"])
+            else:
+                # Try CSV as fallback
+                df = pd.read_csv(path, usecols=["pr_key"])
+            
+            if "pr_key" in df.columns:
+                existing_keys.update(df["pr_key"].astype(str).dropna().tolist())
+        except Exception:
+            # Skip files that fail to load
+            pass
+    
+    return existing_keys
+
+
 def group_prs_by_repo(prs: pd.DataFrame) -> dict[str, list[dict]]:
     """Group a DataFrame of PR records by repository.
 
@@ -134,12 +168,18 @@ def main() -> int:
     retry_failed = os.environ.get("RETRY_FAILED", "0") == "1"
     done_pr_keys = load_done_pr_keys(OUT_PR, retry_failed=retry_failed)
 
-    if done_pr_keys:
-        prs = prs[~prs["pr_key"].isin(done_pr_keys)].copy()
+    # Load existing dataset PR keys to prevent re-emission
+    existing_pr_keys = load_existing_pr_keys(EXISTING_DATASET_PR_PATHS)
+    all_skip_keys = done_pr_keys | existing_pr_keys
+
+    if all_skip_keys:
+        prs = prs[~prs["pr_key"].isin(all_skip_keys)].copy()
 
     print(f"[RESUME] Already processed PRs: {len(done_pr_keys)}")
+    print(f"[RESUME] Existing dataset PRs: {len(existing_pr_keys)}")
+    print(f"[RESUME] Total PRs to skip: {len(all_skip_keys)}")
     print(f"[RESUME] Remaining PRs to process: {len(prs)}")
-    print("[INFO] Storing only OPEN and CLOSED-unmerged PRs.")
+    print("[INFO] Processing OPEN, CLOSED-unmerged, and optionally MERGED PRs (INCLUDE_MERGED flag).")
 
     if len(prs) == 0:
         print("[OK] Nothing to do.")
