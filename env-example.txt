@@ -27,6 +27,7 @@ HF_PARQUET_ENGINE=pyarrow
 MAX_PRS=200000
 GIT_TIMEOUT=120
 MAX_API_RETRIES=25
+MAX_REPO_WORKERS=5
 
 # ================================
 # Output (multiple tables)

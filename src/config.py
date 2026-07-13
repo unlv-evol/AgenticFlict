@@ -19,6 +19,7 @@ Environment Variables:
     SECONDARY_RATE_SLEEP_SECS: Seconds to wait after a secondary rate-limit response (default: ``30``).
     MAX_API_RETRIES: Maximum GitHub API retry attempts per request (default: ``25``).
     REPO_CACHE_DIR: Directory for cached repository clones (default: ``./repo_cache``).
+    MAX_REPO_WORKERS: Maximum repositories to process concurrently (default: min(4, CPU count)).
     OUT_DIR: Directory for Parquet output files (default: ``./out``).
     PIPELINE_VERSION: Provenance tag written to every output row (default: ``dev``).
     STORE_CONFLICT_TEXT: Set to ``1`` to store full conflict text in the regions table.
@@ -57,6 +58,7 @@ SECONDARY_RATE_SLEEP_SECS = int(os.environ.get("SECONDARY_RATE_SLEEP_SECS", "30"
 MAX_API_RETRIES = int(os.environ.get("MAX_API_RETRIES", "25"))
 
 REPO_CACHE_DIR = os.environ.get("REPO_CACHE_DIR", "./repo_cache")
+MAX_REPO_WORKERS = max(1, int(os.environ.get("MAX_REPO_WORKERS", str(min(4, os.cpu_count() or 1)))))
 
 # Base output directory
 OUT_DIR = os.environ.get("OUT_DIR", "./out")
