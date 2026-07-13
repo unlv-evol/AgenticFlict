@@ -23,6 +23,8 @@ from git_ops import (
     conflict_type_for_path,
     resolve_base_oid_before,
     list_pr_merge_commits,
+     merge_tree_check,
+     commit_tree_oid
 )
 from normalize import normalize_prs
 from schema import PRRow, to_dict
@@ -388,10 +390,41 @@ def extract_one(
         pr_row.head_sim_oid = pr_row.head_oid
 
     elif is_merged:
-        # Merged PR: classify as M1 or M3
-        nparents = pr_row.merge_commit_parents or 0
+        # Merged PR: classify as NONE / M1 / M3 (Algorithm 1)
         mc = pr.get("mergeCommit") or {}
+        nparents = pr_row.merge_commit_parents or 0
         nodes = [n["oid"] for n in (mc.get("parents") or {}).get("nodes", [])]
+
+        if not mc:
+            # NONE: merged but no merge commit recorded on the API response.
+            # Do NOT fall through to counterfactual (M3) recovery 
+            # ClassifyMergedPR treats this as a distinct, unrecoverable case.
+            pr_row.conflict_origin = "merge_commit"
+            pr_row.is_occurred = None
+            pr_row.status_code = "ERR_MISSING_OID"
+            pr_row.error_class = "missing_ref"
+            pr_row.error_message_trunc = "merged PR has no mergeCommit metadata"
+
+            pr_rows.append(to_dict(pr_row))
+            runlog_rows.append({
+                "run_id": run_id,
+                "extracted_at": EXTRACTED_AT,
+                "pipeline_version": PIPELINE_VERSION,
+                "pr_key": pr_key,
+                "repo_full_name": repo_full_name,
+                "pr_number": pr_number,
+                "status_code": pr_row.status_code,
+                "error_class": pr_row.error_class,
+                "error_message_trunc": pr_row.error_message_trunc,
+            })
+            return (
+                pd.DataFrame(pr_rows),
+                pd.DataFrame(region_rows),
+                pd.DataFrame(conflict_file_rows),
+                pd.DataFrame(list(repo_rows_by_repo.values())),
+                pd.DataFrame(runlog_rows),
+                pd.DataFrame(conflict_file_commit_rows),
+            )
 
         if nparents >= 2 and len(nodes) >= 2:
             # M1: replay merge commit parents
@@ -487,13 +520,65 @@ def extract_one(
         merge_engine=MERGE_ENGINE,
     )
 
+    tree_equality_check = "not_applicable"
+
     if VALIDATE_DETERMINISM:
+        if pr_row.conflict_origin == "merge_commit" and pr_row.resolving_oid:
+            # PDF Validation Plan item 1: MergeTree(M1, M2) must produce the
+            # same tree as the actual merge commit M. A mismatch means Git
+            # used something other than a plain recursive merge (a merge
+            # strategy option, or a .gitattributes merge driver) — Threat
+            # (i) in §11 — so any conflict we "recovered" here is a false
+            # positive that never occurred in the real merge.
+            _, mt_tree_oid, _mt_paths = merge_tree_check(
+                repo_path, pr_row.base_sim_oid, pr_row.head_sim_oid
+            )
+            actual_tree_oid = commit_tree_oid(repo_path, pr_row.resolving_oid)
+
+            if mt_tree_oid and actual_tree_oid:
+                tree_equality_check = "match" if mt_tree_oid == actual_tree_oid else "mismatch"
+            else:
+                tree_equality_check = "error"
+
+            if tree_equality_check == "mismatch":
+                pr_row.status_code = "ERR_STRATEGY_MERGE_SUSPECTED"
+                pr_row.error_class = "merge"
+                pr_row.error_message_trunc = (
+                    "merge-tree(M1,M2) tree != tree(M): recovered conflict may be a "
+                    "false positive (non-default merge strategy or merge driver)"
+                )[:300]
+                pr_rows.append(to_dict(pr_row))
+                runlog_rows.append({
+                    "run_id": run_id,
+                    "extracted_at": EXTRACTED_AT,
+                    "pipeline_version": PIPELINE_VERSION,
+                    "pr_key": pr_key,
+                    "repo_full_name": repo_full_name,
+                    "pr_number": pr_number,
+                    "status_code": pr_row.status_code,
+                    "error_class": pr_row.error_class,
+                    "error_message_trunc": pr_row.error_message_trunc,
+                    "tree_equality_check": tree_equality_check,
+                    "merge_tree_oid": mt_tree_oid,
+                    "actual_merge_tree_oid": actual_tree_oid,
+                })
+                return (
+                    pd.DataFrame(pr_rows),
+                    pd.DataFrame(region_rows),
+                    pd.DataFrame(conflict_file_rows),
+                    pd.DataFrame(list(repo_rows_by_repo.values())),
+                    pd.DataFrame(runlog_rows),
+                    pd.DataFrame(conflict_file_commit_rows),
+                )
+
+        # Repeatability self-consistency check, secondary safety net across all simulation modes 
         ok2, metrics2, _, _, _ = merge_test(
             repo_path,
             pr_row.base_sim_oid,
             pr_row.head_sim_oid,
             merge_engine=MERGE_ENGINE,
         )
+    
         det_a = bool((not ok) and metrics and metrics.has_text_conflict)
         det_b = bool((not ok2) and metrics2 and metrics2.has_text_conflict)
         if det_a != det_b:
@@ -511,6 +596,7 @@ def extract_one(
                 "status_code": pr_row.status_code,
                 "error_class": pr_row.error_class,
                 "error_message_trunc": pr_row.error_message_trunc,
+                "tree_equality_check": tree_equality_check,
             })
             return (
                 pd.DataFrame(pr_rows),
@@ -563,6 +649,7 @@ def extract_one(
         "status_code": pr_row.status_code,
         "error_class": pr_row.error_class,
         "error_message_trunc": pr_row.error_message_trunc,
+        "tree_equality_check": tree_equality_check,
     })
 
     # ------------------------------------------------------------------
@@ -678,7 +765,7 @@ def extract_one(
             parents = upd.get("parents", [])
             if len(parents) < 2:
                 continue
-            ok2, m2, regs2, cfiles2, _ = merge_test(repo_path, parents[0], parents[1])
+            ok2, m2, regs2, cfiles2, _ = merge_test(repo_path, parents[0], parents[1],merge_engine=MERGE_ENGINE)
             if (not ok2) and m2 and m2.has_text_conflict:
                 n_bu += 1
                 counts2: Dict[str, Dict[str, int]] = {}

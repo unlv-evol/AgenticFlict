@@ -94,7 +94,52 @@ def resolve_base_oid_before(repo_path: str, ref_name: str, before_iso: str) -> O
         return None
 
     ref = f"origin/{ref_name}"
-    rc, out, _ = run(["git", "rev-list", "-1", f"--before={before_iso}", ref], cwd=repo_path)
+    rc, out, _ = run(["git", "rev-list", "-1", "--first-parent", f"--before={before_iso}", ref], cwd=repo_path)
+    sha = out.strip() if rc == 0 else ""
+    return sha if sha else None
+
+def merge_tree_check(repo_path: str, oid_a: str, oid_b: str) -> Tuple[bool, Optional[str], List[str]]:
+    """In-memory three-way merge via ``git merge-tree --write-tree``.
+
+    Side-effect-free: does not touch the working tree or index. Used for tree-equality determinism check,
+    comparing this result's tree against the tree of an actual merge commit.
+
+    Args:
+        repo_path: Path to the local Git repository.
+        oid_a: First commit OID (e.g. the base/M1 side).
+        oid_b: Second commit OID (e.g. the head/M2 side).
+
+    Returns:
+        A 3-tuple ``(clean, tree_oid, conflict_paths)``. ``clean`` is
+        ``True`` on a conflict-free merge; ``tree_oid`` is ``None`` if the
+        command itself failed (as opposed to producing a conflicted tree).
+    """
+    rc, out, _ = run(
+        ["git", "merge-tree", "--write-tree", "-z", "--name-only", oid_a, oid_b],
+        cwd=repo_path,
+    )
+    if rc not in (0, 1):
+        return False, None, []
+
+    parts = out.split("\0")
+    tree_oid = parts[0].strip() if parts else ""
+    conflict_paths = [p for p in parts[1:] if p]
+    return rc == 0, (tree_oid or None), conflict_paths
+
+
+def commit_tree_oid(repo_path: str, commit_oid: str) -> Optional[str]:
+    """Return the OID of the tree object a commit points to.
+
+    Args:
+        repo_path: Path to the local Git repository.
+        commit_oid: Commit SHA.
+
+    Returns:
+        Tree OID string, or ``None`` on failure.
+    """
+    if not commit_oid:
+        return None
+    rc, out, _ = run(["git", "rev-parse", f"{commit_oid}^{{tree}}"], cwd=repo_path)
     sha = out.strip() if rc == 0 else ""
     return sha if sha else None
 
