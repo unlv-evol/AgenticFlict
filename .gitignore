@@ -209,6 +209,8 @@ __marimo__/
 out/
 repo_cache/
 analysis/data/
+bench_outputs/
+out-smoke-test/
 
 # macOS Finder metadata
 .DS_Store
